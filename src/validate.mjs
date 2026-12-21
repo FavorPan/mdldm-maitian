@@ -2,6 +2,7 @@
 // 字段规则来自麦田发布助手的 lib/bundle.js，跟着插件一起更新。
 import fs from 'node:fs'; import path from 'node:path'; import { pathToFileURL } from 'node:url';
 import { pluginDir } from './plugin.mjs';
+import { validateTiktok, tiktokSummaryLine } from './tiktok.mjs';
 
 export async function validateProject(dir) {
   const { validate, PLATFORMS, len } = await import(pathToFileURL(path.join(pluginDir(), 'lib', 'bundle.js')).href);
@@ -9,7 +10,13 @@ export async function validateProject(dir) {
   const files = new Set();
   const walk = (d) => fs.readdirSync(d).forEach(n => { const p = path.join(d, n); fs.statSync(p).isDirectory() ? walk(p) : files.add(path.relative(dir, p).split(path.sep).join('/')); });
   walk(dir);
-  const { errors, warnings } = validate(b, files);
+  const { errors, warnings: rawWarnings } = validate(b, files);
+  const warnings = rawWarnings.filter(w => w !== '未知平台 tiktok，会跳过');
+  if (b.platforms?.tiktok) {
+    const tt = validateTiktok(b, files);
+    errors.push(...tt.errors);
+    warnings.push(...tt.warnings);
+  }
   // moov 必须在文件头，否则小红书报「无视频流信息」、抖音不出表单
   if (b.video && files.has(b.video)) {
     try {
@@ -22,6 +29,7 @@ export async function validateProject(dir) {
   }
   const lines = [`工程：${b.name}（${b.id}）`];
   for (const [id, p] of Object.entries(b.platforms || {})) {
+    if (id === 'tiktok') { const line = tiktokSummaryLine(b); if (line) lines.push(line); continue; }
     const spec = PLATFORMS[id]; if (!spec || p.skip) continue;
     lines.push(`  ${spec.name}：${Object.keys(spec.fields).map(k => `${k} ${len(p[k])}/${spec.fields[k][1]}`).join('，')}；封面 ${(p.covers || []).join('+') || '无'}`);
   }

@@ -4,6 +4,8 @@ import { num, TH_FOLLOWERS } from './metrics.mjs';
 import { db } from './db.mjs';
 import { config } from './feishu.mjs';
 import { SITE } from './site.mjs';
+import { readTiktokFollowers, parseTiktokCount } from './tiktok.mjs';
+export { readTiktokFollowers };
 
 db.exec(`CREATE TABLE IF NOT EXISTS followers (day TEXT, platform TEXT, total INTEGER, gain INTEGER, loss INTEGER, source TEXT, collected_at TEXT, PRIMARY KEY (day, platform));`);
 const dayOf = (d) => { const x = new Date(d); return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`; };
@@ -165,6 +167,35 @@ export const followerCollectors = {
     }, { wait: 6000 });
     const total = num(n); return total != null && { total, history: [] };
   },
+  async tiktok() {   // 配了 tiktokHandle 直接读主页；否则打开 TikTok 主站找「个人资料」链接跳主页读粉丝数
+    const handle = String(config.tiktokHandle || '').replace(/^@/, '').trim();
+    const startUrl = handle ? `https://www.tiktok.com/@${handle}` : 'https://www.tiktok.com/';
+    const raw = await withTab(startUrl, async (t) => {
+      const expr = `(${readTiktokFollowers.toString()})(document)`;
+      if (!handle) {
+        let u = null;
+        for (let i = 0; i < 8 && !u; i++) {
+          u = await evaluate(t, `(() => {
+            const a = document.querySelector('a[data-e2e="nav-profile"]')
+              || [...document.querySelectorAll('a[href^="/@"]')].find((a) => /个人资料|Profile|主页/i.test((a.innerText || '') + (a.getAttribute('aria-label') || '')));
+            return a ? a.href : null;
+          })()`).catch(() => null);
+          if (!u) await sleep(1500);
+        }
+        if (!u) return null;
+        await evaluate(t, `(location.href=${JSON.stringify(u)},1)`).catch(() => null);
+        await sleep(3000);
+      }
+      for (let i = 0; i < 8; i++) {
+        const v = await evaluate(t, expr).catch(() => null);
+        if (v != null) return v;
+        await sleep(1500);
+      }
+      return null;
+    }, { wait: 4000 });
+    const total = parseTiktokCount(raw);
+    return total != null && { total, history: [] };
+  },
   async zsz() {   // 知识站的「粉丝」= 注册用户
     if (!SITE || SITE.salesOnly) return null;
     const r = await withTab(SITE.admin, (t) => evaluate(t, `${get(SITE.dashboardApi)}.then(x=>({total:x.funnel.totalRegistered,trend:x.registrationTrend||[]}))`));
@@ -191,7 +222,7 @@ export async function collectFollowers(only, skip = []) {
   const out = {}, off = new Set([...(config.disabled || []), ...skip]);
   const optedIn = new Set((config.batches || []).flat());
   for (const [p, fn] of Object.entries(followerCollectors)) {
-    if ((p === 'kuaishou' && !optedIn.has('kuaishou')) || (p === 'zhihu' && !optedIn.has('zhihu')) || (p === 'zsz' && SITE?.salesOnly) || (only && !only.includes(p)) || off.has(p)) continue;
+    if ((p === 'kuaishou' && !optedIn.has('kuaishou')) || (p === 'zhihu' && !optedIn.has('zhihu')) || (p === 'tiktok' && !optedIn.has('tiktok')) || (p === 'zsz' && SITE?.salesOnly) || (only && !only.includes(p)) || off.has(p)) continue;
     try { const r = await fn(); if (!r) { out[p] = '没读到'; continue; } const n = saveFollowers(p, r); out[p] = { total: r.total, backfilled: n }; }
     catch (e) { out[p] = '出错：' + e.message.slice(0, 80); }
   }

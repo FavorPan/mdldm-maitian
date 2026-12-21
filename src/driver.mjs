@@ -4,6 +4,11 @@ import { pathToFileURL } from 'node:url';
 import { config } from './feishu.mjs';
 import * as bridge from './bridge.mjs';
 import { pluginDir, pluginInfo } from './plugin.mjs';
+import { checkTiktokLogin, runTiktokPublish, collectTiktokLink } from './tiktok.mjs';
+
+const NATIVE = {
+  tiktok: { checkLogin: checkTiktokLogin, run: runTiktokPublish, link: collectTiktokLink },
+};
 
 export const mode = (process.env.HUB_DRIVER || config.driver || 'direct');
 export const sleep = bridge.sleep;
@@ -40,16 +45,27 @@ const tooOld = (id) => { const p = pluginInfo(); return `麦田发布助手 ${p.
 
 // 跑一批平台；onState(st) 在每次状态变化时调用，st = {id, status, logs, tabId}
 export async function runBatch(project, batch, onState, onStall) {
+  const nativeIds = batch.filter(id => NATIVE[id]);
+  const pluginIds = batch.filter(id => !NATIVE[id]);
+  const nativeOut = [];
+  if (nativeIds.length) {
+    const shim = await import('./chrome-shim.mjs');
+    await shim.launchChrome();
+    for (const id of nativeIds) {
+      nativeOut.push(await NATIVE[id].run(project, { rootPath: config.rootPath, onChange: (st) => onState(st) }));
+    }
+  }
+  if (!pluginIds.length) return nativeOut;
   if (mode !== 'plugin') {
     const { pub } = await load();
-    const [ok, missing] = split(pub, batch);
+    const [ok, missing] = split(pub, pluginIds);
     const gone = missing.map(id => ({ id, status: '异常', logs: [{ kind: 'err', msg: tooOld(id) }] }));
     gone.forEach(onState);
-    if (!ok.length) return gone;
+    if (!ok.length) return [...nativeOut, ...gone];
     const states = await pub.run(project, { rootPath: config.rootPath, platforms: ok, onChange: (st) => onState(st), shouldStop: () => false });
-    return [...Object.values(states), ...gone];
+    return [...nativeOut, ...Object.values(states), ...gone];
   }
-  const r = await bridge.panel('startRaw', [project, batch, config.rootPath]);
+  const r = await bridge.panel('startRaw', [project, pluginIds, config.rootPath]);
   if (!r || !r.ok) throw new Error(`插件没能开始：${r ? r.error : '没有响应'}`);
   for (let miss = 0, warned = false; ;) {
     await sleep(20000);
@@ -57,20 +73,41 @@ export async function runBatch(project, batch, onState, onStall) {
     if (miss >= 6 && !warned) { warned = true; onStall && onStall(); }
     if (!j) continue;
     const st = Array.isArray(j.states) ? j.states : Object.values(j.states || {});
-    for (const s of st) if (batch.includes(s.id)) onState(s);
-    if (!j.running) return st;
+    for (const s of st) if (pluginIds.includes(s.id)) onState(s);
+    if (!j.running) return [...nativeOut, ...st];
   }
 }
 export async function checkLogin(ids) {
-  if (mode === 'plugin') { const r = await bridge.panel('checkLogin', [ids], 120000); return r && r.ok ? r.result : {}; }
-  const { pub } = await load(); const [ok, missing] = split(pub, ids);
+  const nativeIds = ids.filter(id => NATIVE[id]);
+  const pluginIds = ids.filter(id => !NATIVE[id]);
+  const out = {};
+  if (nativeIds.length) {
+    const shim = await import('./chrome-shim.mjs');
+    await shim.launchChrome();
+    await Promise.all(nativeIds.map(async (id) => { out[id] = await NATIVE[id].checkLogin(); }));
+  }
+  if (!pluginIds.length) return out;
+  if (mode === 'plugin') { const r = await bridge.panel('checkLogin', [pluginIds], 120000); return { ...out, ...(r && r.ok ? r.result : {}) }; }
+  const { pub } = await load(); const [ok, missing] = split(pub, pluginIds);
   const r = ok.length ? await pub.preflight(ok, { keepTabs: false }) : {};
   for (const id of missing) r[id] = { ok: false, reason: tooOld(id) };
-  return r;
+  return { ...out, ...r };
 }
 export async function links(project, ids) {
-  if (mode === 'plugin') { const r = await bridge.panel('links', [project, ids], 600000); if (!r || !r.ok) throw new Error(r ? r.error : '没有响应'); return r.result; }
-  return (await load()).pub.collectLinks(project, ids, {});
+  const nativeIds = ids.filter(id => NATIVE[id]);
+  const pluginIds = ids.filter(id => !NATIVE[id]);
+  const out = {};
+  if (nativeIds.length) {
+    const shim = await import('./chrome-shim.mjs');
+    await shim.launchChrome();
+    for (const id of nativeIds) {
+      const v = await NATIVE[id].link(project).catch(() => null);
+      if (v) out[id] = v;
+    }
+  }
+  if (!pluginIds.length) return out;
+  if (mode === 'plugin') { const r = await bridge.panel('links', [project, pluginIds], 600000); if (!r || !r.ok) throw new Error(r ? r.error : '没有响应'); return { ...out, ...r.result }; }
+  return { ...out, ...(await (await load()).pub.collectLinks(project, pluginIds, {})) };
 }
 // 登录不需要插件代码：只开专用 Chrome 和页面（第一次还没装插件时也能用）
 export async function openForLogin(urls) { const shim = await import('./chrome-shim.mjs'); await shim.launchChrome({ foreground: true }); for (const u of urls) await shim.chrome.tabs.create({ url: u, active: true }); }

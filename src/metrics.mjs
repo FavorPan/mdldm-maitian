@@ -2,6 +2,8 @@
 import { evaluate, withTab, sleep } from './driver.mjs';
 import { DOUYIN_CARD } from './account-douyin.mjs';
 import { SITE } from './site.mjs';
+import { tiktokVideoId, readTiktokVideoStats, readTiktokStudioContentMetrics, tiktokMetricsFromStats, TIKTOK_CONTENT_URL } from './tiktok.mjs';
+export { tiktokVideoId, readTiktokVideoStats, readTiktokStudioContentMetrics, tiktokMetricsFromStats };
 
 const J = JSON.stringify;
 // "1.2万" "578.3 萬" "6,017" "5.3K" → 数字
@@ -218,6 +220,20 @@ export const collectors = {
     const m = await withTab(url, (t) => evaluate(t, thActionsJs), { wait: 8000 });
     if (!m) return null;
     return { views: null, likes: num(m.likes), comments: num(m.comments), shares: num(m.reposts), extra: { 分享: num(m.shares) } };
+  },
+  async tiktok({ url }) {   // 走自己已登录的 TikTok Studio 作品管理页读观看次数/赞/评论（公开视频页易触发 403）
+    const vid = tiktokVideoId(url);
+    if (!vid) return null;
+    const raw = await withTab(TIKTOK_CONTENT_URL, async (t) => {
+      const expr = `(${readTiktokStudioContentMetrics.toString()})(document, ${J(vid)})`;
+      for (let i = 0; i < 10; i++) {
+        const r = await evaluate(t, expr).catch(() => null);
+        if (r) return r;
+        await sleep(1500);
+      }
+      return null;
+    }, { wait: 4000 });
+    return tiktokMetricsFromStats(raw);
   },
   async zsz({ url, p }) {
     const id = idOf(url, /courseId=(\w+)/);

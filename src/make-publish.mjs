@@ -13,6 +13,7 @@
 //   ## 八、X         整节就是推文
 //   ## 九、Instagram 整节就是配文（链接点不了，话题标签写在末尾）
 //   ## 十一、Threads  整节就是帖子（≤500 字；「> 」开头的说明行会去掉；可选一行「**话题：** xxx」，只能 1 个）
+//   ## TikTok         整节就是配文（可选；≤2200 字，话题标签 ≤30 个，视频 ≤10 分钟；有 成片-tt.mp4 时自动选用）
 // 工程目录里：成片.mp4、封面/cover-3x4.png、cover-4x3.png、cover-16x9.jpg（有哪个用哪个）
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, basename, dirname, sep } from 'node:path';
@@ -20,6 +21,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { pathToFileURL } from 'node:url';
 import { pluginDir } from './plugin.mjs';
+import { validateTiktok } from './tiktok.mjs';
 // 字段规则来自麦田发布助手（默认是商店版，跟着插件自动更新）
 const { validate } = await import(pathToFileURL(join(pluginDir(), 'lib', 'bundle.js')).href);
 
@@ -93,6 +95,9 @@ if ((s = sec('Threads'))) {
   const t = s.match(/^\*\*话题：\*\*[ \t]*(.+)$/m);
   platforms.threads = { covers: [], text: clean(s.replace(t ? t[0] : '', '').split('\n').filter(l => !/^>/.test(l)).join('\n')), ...(t ? { topic: t[1].trim().replace(/^#/, '') } : {}) };
 }
+if ((s = sec('TikTok'))) {
+  platforms.tiktok = { covers: pick('3x4', '4x3', '16x9').slice(0, 1), ...(files.includes('成片-tt.mp4') ? { video: '成片-tt.mp4' } : {}), caption: clean(s.split('\n').filter(l => !/^>/.test(l)).join('\n')) };
+}
 
 // 成片时长（秒）：有 ffprobe 就读出来，给需要时长的平台用
 let durationSec;
@@ -130,7 +135,14 @@ if (existsSync(target)) {
 }
 writeFileSync(target, JSON.stringify(out, null, 2) + '\n');
 
-const { errors, warnings } = validate(out, new Set(files));
+const fileSet = new Set(files);
+const { errors, warnings: rawWarnings } = validate(out, fileSet);
+const warnings = rawWarnings.filter(w => w !== '未知平台 tiktok，会跳过');
+if (out.platforms.tiktok) {
+  const tt = validateTiktok(out, fileSet);
+  errors.push(...tt.errors);
+  warnings.push(...tt.warnings);
+}
 if (out.platforms.bilibili && !has('16x9')) warnings.push('B站：没有 封面/cover-16x9.jpg，不会改用 4:3（4:3 由 B站从 16:9 自动截取）');
 if (out.platforms.kuaishou && !has('3x4')) warnings.push('快手：没有 封面/cover-3x4.png，不会改用 4:3');
 // Instagram 网页上传单个文件最大 1GB（PolarisCreationConstants.MAX_FILE_SIZE）：成片太大要先转一版
