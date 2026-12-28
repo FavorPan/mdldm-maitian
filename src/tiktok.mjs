@@ -1,5 +1,6 @@
 // TikTok 原生驱动：不依赖麦田发布助手商店插件，直接通过专用 Chrome（chrome-shim.mjs）
-// 完成登录体检、视频上传与配文填写（停在「待你点发布」）、作品链接回传，以及校验和数据解析。
+// 完成登录体检、视频上传、配文填写、自定义封面上传、本地时区定时设置（停在「待你点发布」）、作品链接回传，以及校验和数据解析。
+import fs from 'node:fs';
 import path from 'node:path';
 import { chrome } from './chrome-shim.mjs';
 
@@ -60,7 +61,7 @@ export function validateTiktok(b, files = null) {
     warnings.push('TikTok：配文里的链接点不了，可以改成「主页简介里的链接」');
   }
   if (b.schedule) {
-    warnings.push('TikTok：网页版定时请核对后在上传页开启 Schedule 并手动点发布');
+    warnings.push('TikTok：将按本机时区自动设置 Schedule 并上传封面，停在上传页待你核对后点发布');
   }
   return { errors, warnings };
 }
@@ -242,6 +243,70 @@ export function matchTiktokContentRow(rows, caption) {
   };
 }
 
+// ---------- 封面路径与定时换算纯函数（供发布驱动与单元测试共用） ----------
+
+export function resolveTiktokCoverPath(project, rootPath) {
+  const p = project?.data?.platforms?.tiktok;
+  const coversMap = project?.data?.covers || {};
+  const keys = Array.isArray(p?.covers) && p.covers.length ? p.covers : ['3x4', '4x3', '16x9'];
+  for (const k of keys) {
+    const rel = coversMap[k];
+    if (rel) return { key: k, rel, abs: path.resolve(rootPath, project.dir, rel) };
+  }
+  return null;
+}
+
+const MONTH_MAP = {
+  一月: 1, 二月: 2, 三月: 3, 四月: 4, 五月: 5, 六月: 6,
+  七月: 7, 八月: 8, 九月: 9, 十月: 10, 十一月: 11, 十二月: 12,
+  january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
+  july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
+  jan: 1, feb: 2, mar: 3, apr: 4, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12,
+};
+
+export function parseTiktokMonthName(text) {
+  const s = String(text || '').trim();
+  if (!s) return null;
+  const num = s.match(/^(\d{1,2})\s*月?$/);
+  if (num) {
+    const m = Number(num[1]);
+    return m >= 1 && m <= 12 ? m : null;
+  }
+  return MONTH_MAP[s] ?? MONTH_MAP[s.toLowerCase()] ?? null;
+}
+
+// 将 publish.json 的 ISO 定时（如 2026-12-26T08:00:00+08:00）换算成浏览器本地时区的日期与 5 分钟步进时间
+// tzOffsetMin 与 Date.prototype.getTimezoneOffset() 约定一致：PST(UTC-8)=480，北京时间(UTC+8)=-480
+export function parseTiktokScheduleLocal(scheduleIso, tzOffsetMin = null) {
+  if (!scheduleIso) return null;
+  const ms = Date.parse(scheduleIso);
+  if (!Number.isFinite(ms)) return null;
+  const offset = typeof tzOffsetMin === 'number' && Number.isFinite(tzOffsetMin)
+    ? tzOffsetMin
+    : new Date(ms).getTimezoneOffset();
+  // 5 分钟步进对齐（TikTok 时间滚轮每 5 分钟一格）
+  const roundedMs = Math.round(ms / (5 * 60 * 1000)) * (5 * 60 * 1000);
+  const local = new Date(roundedMs - offset * 60 * 1000);
+  const y = local.getUTCFullYear();
+  const m = local.getUTCMonth() + 1;
+  const d = local.getUTCDate();
+  const hh = local.getUTCHours();
+  const mm = local.getUTCMinutes();
+  const pad = (n) => String(n).padStart(2, '0');
+  return {
+    y,
+    m,
+    d,
+    hh,
+    mm,
+    hhStr: pad(hh),
+    mmStr: pad(mm),
+    hm: `${pad(hh)}:${pad(mm)}`,
+    dateIso: `${y}-${pad(m)}-${pad(d)}`,
+    rounded: roundedMs !== ms,
+  };
+}
+
 // ---------- 极简 CDP 辅助（仅依赖 chrome-shim.mjs，与商店插件零耦合） ----------
 
 async function cdpSend(tabId, method, params = {}) {
@@ -290,12 +355,187 @@ async function cdpKey(tabId, key, code, keyCode, modifiers = 0, text = '') {
 }
 
 const FILE_INPUT_EXPR = `document.querySelector('input[type=file][accept*="video"]') || document.querySelector('input[type=file]')`;
+const COVER_EDIT_BTN_EXPR = `document.querySelector('.edit-container') || [...document.querySelectorAll('div, button, span')].find(e => e.childElementCount === 0 && /^(编辑封面|Edit cover)$/i.test((e.textContent || '').trim()))`;
+const COVER_FILE_INPUT_EXPR = `document.querySelector('.ImageUpload__uploadArea input[type=file]') || [...document.querySelectorAll('input[type=file]')].find(i => /image/i.test(i.accept || ''))`;
+const COVER_SAVE_BTN_EXPR = `[...document.querySelectorAll('.CoverEditor__root button, [role="dialog"] button, button.header-button, button')].find(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !b.disabled && /^(保存|Save|确认|Confirm)$/i.test((b.innerText || b.textContent || '').trim()); })`;
+const SCHEDULE_RADIO_EXPR = `document.querySelector('input[name="postSchedule"][value="schedule"]')`;
+const DATE_COMBO_EXPR = `document.querySelector('[role="combobox"][aria-label="Select date"]') || document.querySelectorAll('.scheduled-picker .Picker__trigger, .schedule-picker .Picker__trigger')[0]`;
+const TIME_COMBO_EXPR = `document.querySelector('[role="combobox"][aria-label="Select time"]') || document.querySelectorAll('.scheduled-picker .Picker__trigger, .schedule-picker .Picker__trigger')[1]`;
 const CAPTION_EDITOR_EXPR = `[...document.querySelectorAll('[contenteditable="true"]')].find(e => e.offsetParent !== null && !e.closest('[role="dialog"]')) || document.querySelector('.public-DraftEditor-content[contenteditable="true"]') || document.querySelector('[contenteditable="true"]')`;
 const LOGIN_PROMPT_EXPR = `(() => {
   if (document.querySelector('input[type=file]')) return false;
   const t = (document.body && document.body.innerText) || '';
   return /Log in to TikTok|登录\\s*TikTok|Use QR code|扫码登录/i.test(t) && !/Select video|选择视频|Drop video/i.test(t);
 })()`;
+
+// 在 TikTok Studio 上传页自动打开封面编辑器、上传自定义封面并点「保存」
+export async function setTiktokCover(tabId, coverPath, push = () => {}) {
+  if (!coverPath || !fs.existsSync(coverPath)) {
+    push('info', `未找到封面文件（${coverPath || '未配置'}），跳过封面上传`);
+    return false;
+  }
+  const hasEdit = await cdpWaitFor(tabId, `!!(${COVER_EDIT_BTN_EXPR})`, 15000, 500);
+  if (!hasEdit) {
+    push('err', '未找到「编辑封面」按钮，请手动上传封面');
+    return false;
+  }
+  await cdpEval(tabId, `(()=>{const e=${COVER_EDIT_BTN_EXPR};if(!e)return false;e.scrollIntoView({block:'center'});e.click();return true})()`);
+  const modalReady = await cdpWaitFor(tabId, `!!(document.querySelector('.CoverEditor__root, .cover-editor-body') || (${COVER_FILE_INPUT_EXPR}))`, 15000, 500);
+  if (!modalReady) {
+    push('err', '封面编辑弹窗未打开，请手动上传封面');
+    return false;
+  }
+  await sleep(800);
+  // 若有「上传封面 / Upload cover」标签先点一次确保进入上传模式
+  await cdpEval(tabId, `(()=>{const t=[...document.querySelectorAll('button,[role="tab"],div,span')].find(e=>e.childElementCount===0&&/^(上传封面|Upload cover)$/i.test((e.textContent||'').trim()));if(t)t.click();return !!t})()`).catch(() => {});
+  await sleep(600);
+
+  const inputReady = await cdpWaitFor(tabId, `!!(${COVER_FILE_INPUT_EXPR})`, 10000, 400);
+  if (!inputReady) {
+    push('err', '封面弹窗内未找到图片上传框，请手动上传封面');
+    return false;
+  }
+  await cdpSetFiles(tabId, COVER_FILE_INPUT_EXPR, [coverPath]);
+  await sleep(2500);
+
+  const saveReady = await cdpWaitFor(tabId, `!!(${COVER_SAVE_BTN_EXPR})`, 15000, 500);
+  if (!saveReady) {
+    push('err', '封面已选入但「保存」按钮未就绪，请在页面点保存');
+    return false;
+  }
+  const clicked = await cdpClick(tabId, COVER_SAVE_BTN_EXPR);
+  if (!clicked) {
+    await cdpEval(tabId, `(()=>{const b=${COVER_SAVE_BTN_EXPR};if(b)b.click();return !!b})()`);
+  }
+  const closed = await cdpWaitFor(tabId, `!document.querySelector('.CoverEditor__root, .cover-editor-body')`, 15000, 500);
+  if (!closed) {
+    push('err', '封面点击保存后弹窗未关闭，请在页面核对封面');
+    return false;
+  }
+  await sleep(800);
+  push('ok', `已自动上传并保存封面：${path.basename(coverPath)}`);
+  return true;
+}
+
+// 在 TikTok Studio 上传页自动切换「预约发布 / Schedule」并按浏览器本地时区填写日期与时间
+export async function setTiktokSchedule(tabId, scheduleIso, push = () => {}) {
+  const tzOffsetMin = await cdpEval(tabId, `new Date(${JSON.stringify(scheduleIso)}).getTimezoneOffset()`).catch(() => null);
+  const target = parseTiktokScheduleLocal(scheduleIso, tzOffsetMin);
+  if (!target) {
+    push('err', `定时格式无法解析（${scheduleIso}），请手动设置 Schedule`);
+    return false;
+  }
+  const hasRadio = await cdpWaitFor(tabId, `!!(${SCHEDULE_RADIO_EXPR})`, 10000, 400);
+  if (!hasRadio) {
+    push('err', '未找到「预约发布 / Schedule」单选框，请手动设置定时');
+    return false;
+  }
+  await cdpEval(tabId, `(()=>{const i=${SCHEDULE_RADIO_EXPR};if(!i)return false;i.scrollIntoView({block:'center'});if(!i.checked)(i.closest('label')||i).click();return true})()`);
+  const pickersReady = await cdpWaitFor(tabId, `!!(${DATE_COMBO_EXPR}) && !!(${TIME_COMBO_EXPR})`, 10000, 400);
+  if (!pickersReady) {
+    push('err', '切到预约发布后未出现日期/时间选择器，请手动设置 Schedule');
+    return false;
+  }
+  await sleep(500);
+
+  // 1. 设置日期
+  await cdpClick(tabId, DATE_COMBO_EXPR);
+  const dateDlgReady = await cdpWaitFor(tabId, `(()=>{const cb=${DATE_COMBO_EXPR};const id=cb?.getAttribute('aria-controls');return !!(id&&document.getElementById(id)?.querySelector('.DatePicker__panel'))})()`, 8000, 300);
+  if (!dateDlgReady) {
+    push('err', '日期选择器弹窗未打开，请手动设置日期');
+    return false;
+  }
+  await sleep(300);
+
+  // 翻月对齐目标年月（最多翻 12 次）
+  for (let step = 0; step < 12; step++) {
+    const cur = await cdpEval(tabId, `(()=>{
+      const cb=${DATE_COMBO_EXPR}; const dlg=document.getElementById(cb?.getAttribute('aria-controls')||'');
+      if(!dlg) return null;
+      return {
+        mText: (dlg.querySelector('.DatePicker__titleMonth')?.textContent||'').trim(),
+        yText: (dlg.querySelector('.DatePicker__titleYear')?.textContent||'').trim(),
+      };
+    })()`);
+    const curM = parseTiktokMonthName(cur?.mText);
+    const curY = Number(cur?.yText);
+    if (curY === target.y && curM === target.m) break;
+    if (!curY || !curM) break;
+    const diff = (target.y - curY) * 12 + (target.m - curM);
+    const btnSel = diff > 0 ? 'button[aria-label="Next month"]' : 'button[aria-label="Previous month"]';
+    await cdpClick(tabId, `document.getElementById((${DATE_COMBO_EXPR})?.getAttribute('aria-controls')||'')?.querySelector('${btnSel}')`);
+    await sleep(350);
+  }
+
+  // 点击目标日（仅匹配当前月内可点击日期单元格）
+  const dayClicked = await cdpClick(tabId, `(()=>{
+    const cb=${DATE_COMBO_EXPR}; const dlg=document.getElementById(cb?.getAttribute('aria-controls')||'');
+    if(!dlg) return null;
+    const cells=[...dlg.querySelectorAll('[role="grid"] button, [role="gridcell"] button, [role="grid"] [role="gridcell"]')];
+    return cells.find(e=>{
+      const txt=(e.innerText||e.textContent||'').trim();
+      if(txt!==${JSON.stringify(String(target.d))}) return false;
+      if(e.disabled || e.getAttribute('aria-disabled')==='true' || e.getAttribute('data-disabled')==='true') return false;
+      if(/outside|otherMonth|disabled/i.test(String(e.className||''))) return false;
+      return true;
+    }) || null;
+  })()`);
+  if (!dayClicked) {
+    push('err', `日历中未找到可点击的目标日期（${target.dateIso}），请手动选择`);
+    return false;
+  }
+  await sleep(500);
+
+  // 2. 设置时间（小时 + 分钟）
+  await cdpClick(tabId, TIME_COMBO_EXPR);
+  const timeDlgReady = await cdpWaitFor(tabId, `(()=>{const cb=${TIME_COMBO_EXPR};const id=cb?.getAttribute('aria-controls');return !!(id&&document.getElementById(id)?.querySelector('.TimePicker__panel'))})()`, 8000, 300);
+  if (!timeDlgReady) {
+    push('err', '时间选择器弹窗未打开，请手动设置时间');
+    return false;
+  }
+  await sleep(300);
+
+  const hourOk = await cdpClick(tabId, `(()=>{
+    const cb=${TIME_COMBO_EXPR}; const dlg=document.getElementById(cb?.getAttribute('aria-controls')||'');
+    if(!dlg) return null;
+    const col=dlg.querySelector('[role="listbox"][aria-label="Hours"]') || dlg.querySelectorAll('.TimePicker__column')[0];
+    if(!col) return null;
+    return col.querySelector('button[aria-label="Hours ${target.hhStr}"]')
+      || [...col.querySelectorAll('button[role="option"], .TimePicker__item')].find(b=>(b.textContent||'').trim()==='${target.hhStr}')
+      || null;
+  })()`);
+  await sleep(350);
+
+  const minOk = await cdpClick(tabId, `(()=>{
+    const cb=${TIME_COMBO_EXPR}; const dlg=document.getElementById(cb?.getAttribute('aria-controls')||'');
+    if(!dlg) return null;
+    const col=dlg.querySelector('[role="listbox"][aria-label="Minutes"]') || dlg.querySelectorAll('.TimePicker__column')[1];
+    if(!col) return null;
+    return col.querySelector('button[aria-label="Minutes ${target.mmStr}"]')
+      || [...col.querySelectorAll('button[role="option"], .TimePicker__item')].find(b=>(b.textContent||'').trim()==='${target.mmStr}')
+      || null;
+  })()`);
+  await sleep(400);
+  // 点击空白处收起时间浮层
+  await cdpKey(tabId, 'Escape', 'Escape', 27).catch(() => {});
+  await sleep(300);
+
+  const verify = await cdpEval(tabId, `({
+    dateText: ((${DATE_COMBO_EXPR})?.innerText || '').trim(),
+    timeText: ((${TIME_COMBO_EXPR})?.innerText || '').trim(),
+    tzText: (document.querySelector('.timezone-select input')?.value || '').trim(),
+  })`).catch(() => ({ dateText: '', timeText: '', tzText: '' }));
+
+  const dateMatch = verify.dateText.includes(String(target.d)) && (verify.dateText.includes(String(target.m)) || verify.dateText.includes(target.dateIso));
+  const timeMatch = verify.timeText === target.hm;
+  if (hourOk && minOk && dateMatch && timeMatch) {
+    const roundNote = target.rounded ? '（已按 5 分钟步进取整）' : '';
+    push('ok', `已自动设定定时：${verify.dateText} ${verify.timeText}（${verify.tzText || '本地时间'}，源定时 ${scheduleIso.replace('T', ' ').slice(0, 16)}）${roundNote}`);
+    return true;
+  }
+  push('err', `定时回读未完全匹配：页面为「${verify.dateText} ${verify.timeText}」，期望「${target.dateIso} ${target.hm}」，请在页面核对`);
+  return false;
+}
 
 // 登录预检：后台打开 TikTok Studio 上传页，确认是否已登录
 export async function checkTiktokLogin() {
@@ -391,7 +631,7 @@ export async function runTiktokPublish(project, { rootPath, onChange } = {}) {
     push('ok', `已填入配文（页面 ${charLen(got)} 字 / 素材 ${charLen(p.caption)} 字）`);
 
     if (project.data.schedule) {
-      push('info', `这期有定时（${project.data.schedule.replace('T', ' ').slice(0, 16)}）：请在 TikTok 上传页核对并手动开启 Schedule`);
+      push('info', `本期待设定时：${project.data.schedule.replace('T', ' ').slice(0, 16)}（上传完成后自动补传封面并设定本机时区 Schedule）`);
     }
 
     setStatus('等待上传完成');
@@ -406,7 +646,28 @@ export async function runTiktokPublish(project, { rootPath, onChange } = {}) {
       setStatus('上传超时');
       return st;
     }
-    push('ok', '视频上传完成，等待你核对后点发布');
+    push('ok', '视频上传完成');
+
+    // 上传完成后切短暂前台聚焦，完成自定义封面上传与 Schedule 填写（CoverEditor 画布在后台标签可能不渲染）
+    await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+    await sleep(1000);
+
+    const coverInfo = resolveTiktokCoverPath(project, rootPath);
+    if (coverInfo) {
+      setStatus('上传封面');
+      await setTiktokCover(tab.id, coverInfo.abs, push).catch((err) => {
+        push('err', `封面上传异常：${err.message || err}，请手动上传封面`);
+      });
+    }
+
+    if (project.data.schedule) {
+      setStatus('设置定时');
+      await setTiktokSchedule(tab.id, project.data.schedule, push).catch((err) => {
+        push('err', `定时设置异常：${err.message || err}，请手动设置 Schedule`);
+      });
+    }
+
+    push('ok', '已填完视频、配文、封面与定时，等待你核对后点发布');
     setStatus('待你发布');
     return st;
   } catch (e) {

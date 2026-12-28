@@ -63,6 +63,9 @@ const {
   readTiktokFollowers,
   parseTiktokCount,
   matchTiktokContentRow,
+  parseTiktokScheduleLocal,
+  parseTiktokMonthName,
+  resolveTiktokCoverPath,
 } = await import('../src/tiktok.mjs');
 const { collectors } = await import('../src/metrics.mjs');
 const { followerCollectors } = await import('../src/followers.mjs');
@@ -285,6 +288,42 @@ test('大屏 API 在 batches 启用 tiktok 时返回 TikTok 平台项', async ()
   } finally {
     await new Promise((r) => srv.close(r));
   }
+});
+
+test('TikTok 定时本地时区换算、月份解析与封面路径解析', () => {
+  // 北京时间 12-26 08:00 (+08:00) 在 PST (UTC-8, offset=+480) 为 12-25 16:00
+  assert.deepEqual(parseTiktokScheduleLocal('2026-12-26T08:00:00+08:00', 480), {
+    y: 2026, m: 12, d: 25, hh: 16, mm: 0, hhStr: '16', mmStr: '00', hm: '16:00', dateIso: '2026-12-25', rounded: false,
+  });
+  // 同时间在北京时区 (UTC+8, offset=-480) 为 12-26 08:00
+  assert.deepEqual(parseTiktokScheduleLocal('2026-12-26T08:00:00+08:00', -480), {
+    y: 2026, m: 12, d: 26, hh: 8, mm: 0, hhStr: '08', mmStr: '00', hm: '08:00', dateIso: '2026-12-26', rounded: false,
+  });
+  // 跨年边界与 5 分钟步进取整
+  const crossYear = parseTiktokScheduleLocal('2027-01-01T08:03:00+08:00', 480);
+  assert.equal(crossYear.dateIso, '2026-12-31');
+  assert.equal(crossYear.hm, '16:05');
+  assert.equal(crossYear.rounded, true);
+  assert.equal(parseTiktokScheduleLocal('not-a-date', 480), null);
+
+  assert.equal(parseTiktokMonthName('十二月'), 12);
+  assert.equal(parseTiktokMonthName('1月'), 1);
+  assert.equal(parseTiktokMonthName('December'), 12);
+  assert.equal(parseTiktokMonthName('Sep'), 9);
+  assert.equal(parseTiktokMonthName('invalid'), null);
+
+  const resolved = resolveTiktokCoverPath({
+    dir: 'AI数字人/07-test',
+    data: {
+      covers: { '3x4': '封面/cover-3x4.png', '16x9': '封面/cover-16x9.jpg' },
+      platforms: { tiktok: { covers: ['3x4'] } },
+    },
+  }, '/tmp/root');
+  assert.deepEqual(resolved, {
+    key: '3x4',
+    rel: '封面/cover-3x4.png',
+    abs: '/tmp/root/AI数字人/07-test/封面/cover-3x4.png',
+  });
 });
 
 test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
