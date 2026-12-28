@@ -63,6 +63,7 @@ const {
   readTiktokFollowers,
   parseTiktokCount,
   matchTiktokContentRow,
+  isFutureTiktokTimestamp,
   parseTiktokScheduleLocal,
   parseTiktokMonthName,
   resolveTiktokCoverPath,
@@ -324,6 +325,47 @@ test('TikTok 定时本地时区换算、月份解析与封面路径解析', () =
     rel: '封面/cover-3x4.png',
     abs: '/tmp/root/AI数字人/07-test/封面/cover-3x4.png',
   });
+});
+
+test('TikTok 列表未来排期时间自动识别为定时，过去时间识别为已发布', () => {
+  const nowBefore = Date.parse('2026-12-28T02:00:00-08:00');
+  const nowAfter = Date.parse('2026-12-28T16:15:00-08:00');
+  assert.equal(isFutureTiktokTimestamp('12月28日 16:00 (GMT-8) Los Angeles', nowBefore), true);
+  assert.equal(isFutureTiktokTimestamp('12月28日 16:00 (GMT-8) Los Angeles', nowAfter), false);
+  assert.equal(isFutureTiktokTimestamp('Dec 28, 16:00 (GMT-8)', nowBefore), true);
+
+  const rows = [
+    {
+      title: '平时拿 AI 两小时就能写出一个小网页',
+      text: '平时拿 AI 两小时就能写出一个小网页\n12月28日 16:00 (GMT-8) Los Angeles\n所有人',
+      url: 'https://www.tiktok.com/@favor9958/video/7724288430842203398',
+    },
+  ];
+  assert.equal(matchTiktokContentRow(rows, '平时拿 AI 两小时就能写出一个小网页 #AI工具', nowBefore).status, '定时');
+  assert.equal(matchTiktokContentRow(rows, '平时拿 AI 两小时就能写出一个小网页 #AI工具', nowAfter).status, '已发布');
+});
+
+test('validateProject 拦截抖音超过 20 字符的标题（未跳过报错，已跳过警告）', async () => {
+  const dir = fs.mkdtempSync(path.join(tmpDir, 'dy-'));
+  const moov = Buffer.alloc(16);
+  moov.writeUInt32BE(8, 0); moov.write('moov', 4, 'latin1');
+  moov.writeUInt32BE(8, 8); moov.write('mdat', 12, 'latin1');
+  fs.writeFileSync(path.join(dir, '成片.mp4'), moov);
+  fs.writeFileSync(path.join(dir, 'publish.json'), JSON.stringify({
+    version: 1, id: 'dy-test', name: '抖音字数测试', video: '成片.mp4',
+    platforms: { douyin: { title: '这是一条超过二十个字符上限的测试抖音标题文字', body: '正文' } },
+  }));
+  const bad = await validateProject(dir);
+  assert.equal(bad.ok, false);
+  assert.ok(bad.errors.some((e) => /手机端上限为 20 字/.test(e)));
+
+  fs.writeFileSync(path.join(dir, 'publish.json'), JSON.stringify({
+    version: 1, id: 'dy-test', name: '抖音字数测试', video: '成片.mp4',
+    platforms: { douyin: { title: '这是一条超过二十个字符上限的测试抖音标题文字', body: '正文', skip: '手动发' } },
+  }));
+  const skipped = await validateProject(dir);
+  assert.equal(skipped.ok, true);
+  assert.ok(skipped.warnings.some((w) => /手机端实际限制 20 字/.test(w)));
 });
 
 test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));

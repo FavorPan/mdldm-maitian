@@ -17,6 +17,12 @@ export async function validateProject(dir) {
     errors.push(...tt.errors);
     warnings.push(...tt.warnings);
   }
+  // 抖音手机端标题实际硬上限为 20 字符（网页插件 bundle.js 按 30 字校验）
+  const dy = b.platforms?.douyin;
+  if (dy && len(dy.title) > 20) {
+    if (dy.skip) warnings.push(`抖音：title ${len(dy.title)} 字，手机端实际限制 20 字（当前已跳过，手动发时请缩短）`);
+    else errors.push(`抖音：title ${len(dy.title)} 字，手机端上限为 20 字`);
+  }
   // moov 必须在文件头，否则小红书报「无视频流信息」、抖音不出表单
   if (b.video && files.has(b.video)) {
     try {

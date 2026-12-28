@@ -213,7 +213,48 @@ export function readTiktokFollowers(document) {
 const normText = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
 const stripTags = (s) => String(s || '').replace(/#[^\s#]+/g, '');
 
-export function matchTiktokContentRow(rows, caption) {
+// 判断 TikTok Studio 列表行里的时间戳是否晚于当前时间（中文/英文定时条目不带「定时/Scheduled」字样，仅显示未来排期时间）
+export function isFutureTiktokTimestamp(text, nowMs = Date.now()) {
+  if (!text) return false;
+  const s = String(text);
+  let y, m, d, hh, mm, tzMin = null;
+  const tzMatch = s.match(/\((?:GMT|UTC)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\)/i);
+  if (tzMatch) {
+    const sign = tzMatch[1] === '+' ? 1 : -1;
+    tzMin = sign * (Number(tzMatch[2]) * 60 + Number(tzMatch[3] || 0));
+  }
+  const zh = s.match(/(?:(\d{4})年\s*)?(\d{1,2})月(\d{1,2})日\s+(\d{1,2}):(\d{2})/);
+  const iso = s.match(/(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})/);
+  const en = s.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})(?:,?\s*(\d{4}))?,?\s+(\d{1,2}):(\d{2})/i);
+  if (zh) {
+    y = zh[1] ? Number(zh[1]) : null;
+    m = Number(zh[2]); d = Number(zh[3]); hh = Number(zh[4]); mm = Number(zh[5]);
+  } else if (iso) {
+    y = Number(iso[1]); m = Number(iso[2]); d = Number(iso[3]); hh = Number(iso[4]); mm = Number(iso[5]);
+  } else if (en) {
+    m = parseTiktokMonthName(en[1]);
+    if (!m) return false;
+    d = Number(en[2]); y = en[3] ? Number(en[3]) : null; hh = Number(en[4]); mm = Number(en[5]);
+  } else {
+    return false;
+  }
+
+  const now = new Date(nowMs);
+  const baseYear = y ?? now.getUTCFullYear();
+  const buildMs = (yr) => (tzMin === null
+    ? new Date(yr, m - 1, d, hh, mm).getTime()
+    : Date.UTC(yr, m - 1, d, hh, mm) - tzMin * 60000);
+
+  let ts = buildMs(baseYear);
+  if (y === null) {
+    const halfYear = 180 * 86400e3;
+    if (ts - nowMs < -halfYear) ts = buildMs(baseYear + 1);
+    else if (ts - nowMs > halfYear) ts = buildMs(baseYear - 1);
+  }
+  return Number.isFinite(ts) && ts > nowMs + 60000;
+}
+
+export function matchTiktokContentRow(rows, caption, nowMs = Date.now()) {
   if (!Array.isArray(rows) || !rows.length || !caption) return null;
   const firstLine = String(caption).split('\n').map((l) => l.trim()).find(Boolean) || '';
   const heads = [
@@ -231,7 +272,7 @@ export function matchTiktokContentRow(rows, caption) {
   if (!hit) return null;
 
   const meta = `${hit.status || ''} ${hit.text || ''}`;
-  const status = /scheduled|定时/i.test(meta)
+  const status = (/scheduled|定时/i.test(meta) || isFutureTiktokTimestamp(meta, nowMs))
     ? '定时'
     : /under review|processing|审核|处理中/i.test(meta)
       ? '审核中'
